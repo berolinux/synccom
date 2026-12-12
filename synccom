@@ -1,0 +1,1593 @@
+#!/usr/bin/env python3
+"""
+synccom - sync.com Linux command-line client
+
+Usage:
+    synccom login [<email> [<password>]]
+    synccom logout
+    synccom ls [-f] [<path>]
+    synccom mkdir [-p] [-f] <path>
+    synccom upload [-p] [-f] <local_file> [<remote_path>]
+    synccom download [-f] [-j N] <remote_path> [<local_dest>]
+    synccom mv [-f] <remote_src> <remote_dest>
+    synccom rm [-r] [-f] <remote_path>
+
+Flags:
+    -f / --files    Operate on Files (desktop sync) root instead of Vault
+    --vault         Operate on Vault root (default)
+    -j N / --jobs N Parallel workers for download (default: 4)
+    -p / --parents  Create parent directories as needed (mkdir, upload)
+
+Credentials are stored in ~/.config/synccom/config.json (mode 600).
+Run 'synccom login' once to authenticate. A stored session that Sync
+rejects has to be created again with 'synccom login'.
+
+The default root (vault or files) can be set in the config file:
+    "default_root": "vault"   # or "files"
+
+Resume state for interrupted transfers is stored in <filename>.synctmp
+alongside the destination file. It is removed on successful completion.
+
+Upload resume note: only the narrow case of "all bundles uploaded but
+webfinishbackup interrupted" is resumable. A mid-upload interruption
+always restarts from scratch, since the server discards partial blobs.
+"""
+
+import os
+import sys
+import json
+import stat
+import hmac
+import math
+import time
+import zlib
+import base64
+import struct
+import hashlib
+import getpass
+import argparse
+import threading
+import concurrent.futures
+
+import bcrypt
+import requests
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+
+# Authenticated calls use the web app's /api/v1/<command> routes.
+# Password login stays on legacy api.php. Browser and desktop device
+# types are stopped there by a Cloudflare Turnstile challenge, and
+# sessionnewagent accepts the password but does not open a session the
+# file API will keep. An SDK sessionnew does both.
+API_LEGACY       = "https://secure30.sync.com/api.php"
+API_ROOTS        = {
+    "ca-central":  "https://cp.sync.com",
+    "GLOBAL":      "https://cp.sync.com",
+    "FORCEGLOBAL": "https://cp.sync.com",
+    "us-central":  "https://us.sync.com",
+    "US":          "https://us.sync.com",
+    "FORCEUS":     "https://us.sync.com",
+}
+DEFAULT_API_ROOT = "https://cp.sync.com"
+UPLOAD_HOST      = "https://m224.sync.com"
+DOWNLOAD_HOST    = "https://m224.sync.com"
+ENGINE           = "cp-3.1.38"
+DEVICE_TYPE      = 3    # web; kept for sessions saved before SDK login
+DEVICE_TYPE_SDK  = 13   # login device type that does not require Turnstile
+# Login-time failures the caller turns into a message. Everything else
+# is reported by _api itself.
+LOGIN_COMMANDS   = {"getloginsalt", "sessionnew", "sessionnewagent", "getuserkeys"}
+GCM_PACKET_SIZE  = 131072   # encrypted chunk size (bytes)
+GCM_PAYLOAD_SIZE = 131036   # plaintext chunk size (bytes)
+GCM_OVERHEAD     = 36       # per-chunk overhead
+
+# Upload bundle size: server accepts ~100MB per uploadmultichunk call.
+# restart_from_offset uses encrypted bytes: 800 × 131072 = 104,857,600.
+UPLOAD_BUNDLE_CHUNKS = 800
+UPLOAD_BUNDLE_ENC    = UPLOAD_BUNDLE_CHUNKS * GCM_PACKET_SIZE
+UPLOAD_BUNDLE_PLAIN  = UPLOAD_BUNDLE_CHUNKS * GCM_PAYLOAD_SIZE
+
+CONFIG_PATH = os.path.expanduser("~/.config/synccom/config.json")
+# Sync error 9429 / 8004 lock sign-in for 30 minutes after the last
+# attempt. A further attempt starts that window over, so remember it
+# locally and do not send another login until it has passed.
+LOGIN_HOLD_PATH    = os.path.expanduser("~/.config/synccom/login-hold")
+LOGIN_HOLD_SECONDS = 30 * 60
+
+# ── Crypto helpers ─────────────────────────────────────────────────────────────
+
+def hash_password(password: str, salt: str) -> str:
+    k = hashlib.sha1(password.encode()).hexdigest()
+    x = hashlib.sha256((k + k[4:24]).encode()).hexdigest()
+    return bcrypt.hashpw(x.encode(), salt.encode()).decode()
+
+
+def password_decrypt(enc_value: str, raw_password: str) -> bytes:
+    assert enc_value.startswith("30:")
+    raw        = base64.b64decode(enc_value[3:])
+    salt       = raw[0:12]
+    iv         = raw[12:24]
+    ct_and_tag = raw[24:]
+    ciphertext = ct_and_tag[:-12]
+    tag        = ct_and_tag[-12:]
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
+                     salt=salt, iterations=10000)
+    key = kdf.derive(raw_password.encode())
+    d = Cipher(algorithms.AES(key),
+               modes.GCM(iv, tag, min_tag_length=12)).decryptor()
+    return d.update(ciphertext) + d.finalize()
+
+
+def filename_decrypt(enc_name: str, key_bytes: bytes) -> str:
+    assert enc_name.startswith("1:")
+    raw        = base64.b64decode(enc_name[2:])
+    iv         = raw[0:12]
+    ct_and_tag = raw[12:]
+    ciphertext = ct_and_tag[:-12]
+    tag        = ct_and_tag[-12:]
+    key        = key_bytes[32:64]
+    d = Cipher(algorithms.AES(key),
+               modes.GCM(iv, tag, min_tag_length=12)).decryptor()
+    return (d.update(ciphertext) + d.finalize()).decode('utf-8')
+
+
+def filename_encrypt(name: str, key_bytes: bytes) -> str:
+    iv  = os.urandom(12)
+    key = key_bytes[32:64]
+    e   = Cipher(algorithms.AES(key), modes.GCM(iv)).encryptor()
+    ct  = e.update(name.encode('utf-8')) + e.finalize()
+    tag = e.tag[:12]
+    return "1:" + base64.b64encode(iv + ct + tag).decode()
+
+
+def decrypt_sharekey(enc_sharekey_b64: str, priv_key_pem: str) -> bytes:
+    priv = serialization.load_pem_private_key(
+        priv_key_pem.encode(), password=None)
+    raw = priv.decrypt(base64.b64decode(enc_sharekey_b64),
+                       asym_padding.PKCS1v15())
+    return base64.b64decode(raw.decode('ascii'))
+
+
+def decrypt_datakey(enc_data_key: str, sharekey: bytes) -> bytes:
+    assert enc_data_key.startswith("2:")
+    raw = base64.b64decode(enc_data_key[2:])
+    iv, ct, tag = raw[:12], raw[12:-12], raw[-12:]
+    d = Cipher(algorithms.AES(sharekey[:32]),
+               modes.GCM(iv, tag, min_tag_length=12)).decryptor()
+    return d.update(ct) + d.finalize()
+
+
+def encrypt_datakey(data_key: bytes, sharekey: bytes) -> str:
+    iv = os.urandom(12)
+    e  = Cipher(algorithms.AES(sharekey[:32]), modes.GCM(iv)).encryptor()
+    ct  = e.update(data_key) + e.finalize()
+    tag = e.tag[:12]
+    return "2:" + base64.b64encode(iv + ct + tag).decode()
+
+
+def encrypt_digest(sha1_bytes: bytes, data_key: bytes) -> str:
+    iv = os.urandom(12)
+    e  = Cipher(algorithms.AES(data_key[:32]), modes.GCM(iv)).encryptor()
+    ct  = e.update(sha1_bytes) + e.finalize()
+    tag = e.tag[:12]
+    return "2:" + base64.b64encode(iv + ct + tag).decode()
+
+
+def encrypt_chunk(plaintext: bytes, data_key: bytes, offset: int = 0) -> bytes:
+    """Encrypt one GCM chunk. offset = plaintext byte offset in file."""
+    hi     = (offset >> 32) & 0xFFFFFFFF
+    lo     = offset & 0xFFFFFFFF
+    header = struct.pack('>II', hi, lo) + b'\x00' * 4
+    iv     = os.urandom(12)
+    e      = Cipher(algorithms.AES(data_key[:32]), modes.GCM(iv)).encryptor()
+    e.authenticate_additional_data(header)
+    ct  = e.update(plaintext) + e.finalize()
+    tag = e.tag[:12]
+    return header + iv + ct + tag
+
+
+def decrypt_chunk(chunk: bytes, data_key: bytes) -> bytes:
+    header = chunk[0:12]
+    iv     = chunk[12:24]
+    ct     = chunk[24:-12]
+    tag    = chunk[-12:]
+    d = Cipher(algorithms.AES(data_key[:32]),
+               modes.GCM(iv, tag, min_tag_length=12)).decryptor()
+    d.authenticate_additional_data(header)
+    return d.update(ct) + d.finalize()
+
+
+def api_error_text(data: dict) -> str:
+    if not isinstance(data, dict):
+        return str(data)[:300]
+    msg  = data.get("error_msg") or data.get("error_message") or ""
+    errs = data.get("errors")
+    if not msg and isinstance(errs, list) and errs and isinstance(errs[0], dict):
+        msg = errs[0].get("error_msg") or errs[0].get("error_message") or ""
+    code = data.get("error_code")
+    if msg and code:
+        return f"{msg} (error {code})"
+    if msg:
+        return str(msg)
+    if code:
+        return f"error {code}"
+    safe = {k: v for k, v in data.items()
+            if k not in ("access_token", "access_secret", "password",
+                         "enc_priv_key", "enc_meta_key")}
+    return str(safe)[:300]
+
+
+def root_for_region(region) -> str:
+    if not region:
+        return ""
+    return API_ROOTS.get(str(region), "")
+
+
+def sign_request(body: dict, access_token: str, access_secret: str,
+                 uid: int, web_device_id: int) -> dict:
+    out      = dict(body)
+    servtime = out.get("servtime") or int(time.time() * 1000)
+    message  = f"{access_token}{uid}{web_device_id}{servtime}"
+    sig = hmac.new(access_secret.encode(),
+                   message.encode(), hashlib.sha1).hexdigest()
+    out["servtime"]     = servtime
+    out["access_token"] = access_token
+    out["signature"]    = sig
+    return out
+
+
+# ── Resume state ───────────────────────────────────────────────────────────────
+
+def sidecar_path(file_path: str) -> str:
+    return file_path + ".synctmp"
+
+
+def save_state(file_path: str, state: dict):
+    with open(sidecar_path(file_path), 'w') as f:
+        json.dump(state, f)
+
+
+def load_state(file_path: str) -> dict:
+    p = sidecar_path(file_path)
+    if not os.path.exists(p):
+        return {}
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def remove_state(file_path: str):
+    p = sidecar_path(file_path)
+    if os.path.exists(p):
+        os.remove(p)
+
+
+def find_verified_download_chunks(local_dest: str, filesize: int,
+                                   total_chunks: int,
+                                   saved_done: set) -> set:
+    """
+    Return the contiguous prefix of verified chunks.
+    Uses the sidecar set as primary truth, validated against file content.
+    Stops at first gap or all-zero chunk (unwritten sparse region).
+    """
+    if not os.path.exists(local_dest):
+        return set()
+    existing_size = os.path.getsize(local_dest)
+    if existing_size == 0:
+        return set()
+
+    verified = set()
+    with open(local_dest, 'rb') as f:
+        for idx in range(total_chunks):
+            if idx not in saved_done:
+                break
+            plain_offset = idx * GCM_PAYLOAD_SIZE
+            is_last      = (idx == total_chunks - 1)
+            chunk_len    = (filesize - plain_offset) if is_last \
+                           else GCM_PAYLOAD_SIZE
+            if plain_offset + chunk_len > existing_size:
+                break
+            f.seek(plain_offset)
+            data = f.read(chunk_len)
+            if len(data) < chunk_len:
+                break
+            if all(b == 0 for b in data):
+                break
+            verified.add(idx)
+    return verified
+
+
+# ── Config ─────────────────────────────────────────────────────────────────────
+
+def save_config(cfg: dict):
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    with open(CONFIG_PATH, 'w') as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(CONFIG_PATH, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def load_config() -> dict:
+    if not os.path.exists(CONFIG_PATH):
+        die("Not logged in. Run: synccom login")
+    with open(CONFIG_PATH) as f:
+        return json.load(f)
+
+
+def die(msg: str):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def read_login_hold():
+    try:
+        with open(LOGIN_HOLD_PATH) as f:
+            data = json.load(f)
+        until = float(data.get("until") or 0)
+    except Exception:
+        return 0, None
+    return until, data.get("code")
+
+
+def note_login_hold(code) -> float:
+    until = time.time() + LOGIN_HOLD_SECONDS
+    os.makedirs(os.path.dirname(LOGIN_HOLD_PATH), exist_ok=True)
+    with open(LOGIN_HOLD_PATH, "w") as f:
+        json.dump({"until": until, "code": int(code)}, f)
+    os.chmod(LOGIN_HOLD_PATH, stat.S_IRUSR | stat.S_IWUSR)
+    return until
+
+
+def clear_login_hold():
+    try:
+        os.remove(LOGIN_HOLD_PATH)
+    except FileNotFoundError:
+        pass
+
+
+def login_hold_message(until, code) -> str:
+    when = time.strftime("%H:%M", time.localtime(until))
+    left = max(1, int((until - time.time() + 59) // 60))
+    label = f"error {code}" if code else "too many attempts"
+    return (f"Sync locked sign-in until {when} ({left} min left, {label}). "
+            f"An attempt before that starts the 30 minutes over.")
+
+
+def refuse_login_hold():
+    until, code = read_login_hold()
+    if until > time.time():
+        die(login_hold_message(until, code))
+
+
+def format_size(size: int) -> str:
+    if size >= 1_073_741_824:
+        return f"{size/1_073_741_824:.1f}G"
+    elif size >= 1_048_576:
+        return f"{size/1_048_576:.1f}M"
+    elif size >= 1024:
+        return f"{size/1024:.1f}K"
+    return f"{size}B"
+
+
+# ── SyncClient ─────────────────────────────────────────────────────────────────
+
+class SyncClient:
+    def __init__(self):
+        self.session        = requests.Session()
+        self.session.headers.update({
+            "Content-Type": "application/json",
+            "Accept":       "application/json",
+        })
+        self.access_token   = None
+        self.access_secret  = None
+        self.uid            = None
+        self.web_device_id  = None
+        self.web_sync_id    = None
+        self.syncus_sync_id = None
+        self.pubkey_id      = None
+        self.meta_key       = None
+        self.priv_key_pem   = None
+        self.api_root       = DEFAULT_API_ROOT
+        self.upload_host    = UPLOAD_HOST
+        self.download_host  = DOWNLOAD_HOST
+        self.devicetypeid   = DEVICE_TYPE
+        self._loaded        = False
+        self._prefer_legacy = False
+
+    def from_config(self, cfg: dict):
+        self.access_token   = cfg["access_token"]
+        self.access_secret  = cfg["access_secret"]
+        self.uid            = cfg["uid"]
+        self.web_device_id  = cfg["web_device_id"]
+        self.web_sync_id    = cfg["web_sync_id"]
+        self.syncus_sync_id = cfg.get("syncus_sync_id")
+        self.pubkey_id      = cfg["pubkey_id"]
+        self.meta_key       = base64.b64decode(cfg["meta_key"])
+        self.priv_key_pem   = cfg["priv_key_pem"]
+        self.api_root       = cfg.get("api_root") or DEFAULT_API_ROOT
+        self.upload_host    = cfg.get("upload_host") or UPLOAD_HOST
+        self.download_host  = cfg.get("download_host") or DOWNLOAD_HOST
+        self.devicetypeid   = self._device_type(cfg.get("devicetypeid"))
+        self._loaded        = True
+        return self
+
+    def _device_type(self, value) -> int:
+        try:
+            kind = int(value)
+        except (TypeError, ValueError):
+            return DEVICE_TYPE
+        if kind <= 0:
+            return DEVICE_TYPE
+        return kind
+
+    def to_config(self) -> dict:
+        return {
+            "access_token":   self.access_token,
+            "access_secret":  self.access_secret,
+            "uid":            self.uid,
+            "web_device_id":  self.web_device_id,
+            "web_sync_id":    self.web_sync_id,
+            "syncus_sync_id": self.syncus_sync_id,
+            "pubkey_id":      self.pubkey_id,
+            "meta_key":       base64.b64encode(self.meta_key).decode(),
+            "priv_key_pem":   self.priv_key_pem,
+            "default_root":   "vault",
+            "api_root":       self.api_root,
+            "upload_host":    self.upload_host,
+            "download_host":  self.download_host,
+            "devicetypeid":   self.devicetypeid,
+        }
+
+    def _params(self) -> dict:
+        return {
+            "engine":       ENGINE,
+            "userid":       self.uid or 0,
+            "deviceid":     self.web_device_id or 0,
+            "devicetypeid": self.devicetypeid,
+        }
+
+    def _decode(self, response):
+        try:
+            data = response.json()
+        except Exception:
+            data = None
+        return response.status_code, data, response.text[:300]
+
+    def _post(self, url: str, params: dict, body: dict, sign: bool):
+        payload = dict(body)
+        headers = {}
+        if sign and self.access_token:
+            payload = sign_request(payload, self.access_token,
+                                   self.access_secret, self.uid,
+                                   self.web_device_id)
+            headers["X-Session-Token"] = self.access_token
+        response = self.session.post(url, params=params, json=payload,
+                                     headers=headers, timeout=120)
+        return self._decode(response)
+
+    def _post_v1(self, command: str, body: dict, root: str = ""):
+        root = root or self.api_root
+        return self._post(f"{root}/api/v1/{command}", self._params(),
+                          body, sign=True)
+
+    def _post_legacy(self, command: str, body: dict, sign: bool = True):
+        params = dict(self._params())
+        params["command"] = command
+        return self._post(API_LEGACY, params, body, sign=sign)
+
+    def _transport_failure(self, status: int, data) -> bool:
+        if not isinstance(data, dict):
+            return True
+        if data.get("error_code") in (8998, 8999, 9403):
+            return True
+        return False
+
+    def _note_hosts(self, data: dict):
+        hosts = data.get("servers_web") if isinstance(data, dict) else None
+        if not hosts:
+            return
+        host = str(hosts[0])
+        if not host.startswith("http"):
+            host = "https://" + host
+        host = host.rstrip("/")
+        if host == self.upload_host and host == self.download_host:
+            return
+        self.upload_host   = host
+        self.download_host = host
+        self._persist_runtime()
+
+    def _persist_runtime(self):
+        if not self._loaded or not os.path.exists(CONFIG_PATH):
+            return
+        cfg     = load_config()
+        changed = False
+        for key, value in (("api_root", self.api_root),
+                           ("upload_host", self.upload_host),
+                           ("download_host", self.download_host)):
+            if cfg.get(key) != value:
+                cfg[key] = value
+                changed  = True
+        if changed:
+            save_config(cfg)
+
+    def _finish(self, command: str, status: int, data, raw: str,
+                region_retry: bool) -> dict:
+        if not isinstance(data, dict):
+            die(f"{command} failed: HTTP {status} {raw[:200]}")
+        if data.get("logout") == 1 and command != "sessiondelete":
+            other = root_for_region(data.get("region"))
+            if other and other != self.api_root and not region_retry:
+                self.api_root = other
+                self._persist_runtime()
+                return self._api(command, self._last_body,
+                                 _region_retry=True)
+            die("Session expired. Run: synccom login")
+        if (data.get("success") == 0 and command not in LOGIN_COMMANDS
+                and command != "sessiondelete"):
+            die(f"{command} failed: {api_error_text(data)}")
+        self._note_hosts(data)
+        return data
+
+    def _api(self, command: str, body: dict, *,
+             _region_retry: bool = False) -> dict:
+        self._last_body = body
+        if self._prefer_legacy:
+            status, data, raw = self._post_legacy(command, body)
+            return self._finish(command, status, data, raw, _region_retry)
+
+        status, data, raw = self._post_v1(command, body)
+        v1_rejected = (
+            self._transport_failure(status, data)
+            or (isinstance(data, dict) and data.get("logout") == 1
+                and command != "sessiondelete")
+            or (command == "getuserkeys" and isinstance(data, dict)
+                and not data.get("success"))
+        )
+        if v1_rejected:
+            lstatus, ldata, lraw = self._post_legacy(command, body)
+            legacy_ok = not self._transport_failure(lstatus, ldata)
+            v1_logout = isinstance(data, dict) and data.get("logout") == 1
+            legacy_logout = isinstance(ldata, dict) and ldata.get("logout") == 1
+            if legacy_ok and not (v1_logout and legacy_logout):
+                self._prefer_legacy = True
+                status, data, raw = lstatus, ldata, lraw
+        return self._finish(command, status, data, raw, _region_retry)
+
+    def _legacy_login(self, command: str, body: dict, devicetypeid=None,
+                      anon: bool = False) -> dict:
+        """Unsigned legacy call.
+
+        Salt, sessionnew and getuserkeys are authenticated by the
+        password hash. The web client sends getuserkeys before it
+        stores the new access token. Signing that call is what came
+        back as a logged-out session after sessionnewagent.
+        """
+        saved_token  = self.access_token
+        saved_uid    = self.uid
+        saved_device = self.web_device_id
+        saved_type   = self.devicetypeid
+        self.access_token = None
+        if anon:
+            self.uid           = 0
+            self.web_device_id = 0
+        if devicetypeid is not None:
+            self.devicetypeid = devicetypeid
+        try:
+            status, data, raw = self._post_legacy(command, body, sign=False)
+        finally:
+            self.access_token  = saved_token
+            self.uid           = saved_uid
+            self.web_device_id = saved_device
+            self.devicetypeid  = saved_type
+        if not isinstance(data, dict):
+            die(f"{command} failed: HTTP {status} {raw[:200]}")
+        return data
+
+    def _usable_keys(self, data: dict):
+        if not isinstance(data, dict):
+            return None
+        if data.get("enc_meta_key") and data.get("enc_priv_key"):
+            return data
+        user = data.get("userattr")
+        if isinstance(user, dict) and user.get("enc_meta_key") \
+                and user.get("enc_priv_key"):
+            return user
+        return None
+
+    def _login_rejected(self, sess: dict):
+        code = sess.get("error_code")
+        text = api_error_text(sess)
+        if code in (8004, 9429):
+            die(login_hold_message(note_login_hold(code), code))
+        if sess.get("logout") == 1:
+            die(f"Login did not open a session: {text}")
+        die(f"Authentication failed: {text}")
+
+    def _session_field(self, sess: dict, key: str):
+        if sess.get(key) not in (None, ""):
+            return sess.get(key)
+        user = sess.get("userattr")
+        if isinstance(user, dict):
+            return user.get(key)
+        return None
+
+    def login(self, email: str, password: str):
+        refuse_login_hold()
+        email = email.lower()
+        salt_resp = self._legacy_login("getloginsalt", {
+            "username_b64": base64.b64encode(email.encode()).decode(),
+        })
+        salt = salt_resp.get("salt")
+        if not salt:
+            die(f"getloginsalt failed: {api_error_text(salt_resp)}")
+        auth_hash = hash_password(password, salt)
+
+        # Query devicetypeid selects the session kind. Set it before
+        # sessionnew and keep it for every later request.
+        self.devicetypeid = DEVICE_TYPE_SDK
+        twofa = ""
+        while True:
+            sess = self._legacy_login("sessionnew", {
+                "username":  email,
+                "password":  auth_hash,
+                "twofacode": twofa,
+            })
+            if (sess.get("success") and not sess.get("errors")
+                    and sess.get("logout") != 1):
+                break
+            if sess.get("error_code") == 8022 and not twofa:
+                if not sys.stdin.isatty():
+                    die("Authentication token required")
+                twofa = getpass.getpass("Authentication token: ")
+                if not twofa:
+                    die("Authentication token required")
+                continue
+            self._login_rejected(sess)
+
+        self.uid            = self._session_field(sess, "uid")
+        self.web_device_id  = self._session_field(sess, "web_device_id")
+        self.web_sync_id    = self._session_field(sess, "web_sync_id")
+        self.syncus_sync_id = self._session_field(sess, "syncus_sync_id")
+        self.pubkey_id      = self._session_field(sess, "pubkey_id")
+        self.access_token   = self._session_field(sess, "access_token")
+        self.access_secret  = self._session_field(sess, "access_secret")
+        if not self.access_token or not self.access_secret or not self.uid \
+                or not self.web_device_id or not self.web_sync_id:
+            hidden = {"access_token", "access_secret", "password",
+                      "enc_priv_key", "enc_meta_key"}
+            die("Login response missing session fields: "
+                + ", ".join(sorted(k for k in sess.keys()
+                                   if k not in hidden)))
+        region_root = root_for_region(self._session_field(sess, "region"))
+        if region_root:
+            self.api_root = region_root
+
+        key_body = {"username": email, "password": auth_hash}
+        keys     = self._legacy_login("getuserkeys", key_body, anon=True)
+        got      = self._usable_keys(keys)
+        # A definitive auth or rate-limit answer will not change if the
+        # device type changes. Anything else gets one web-type retry.
+        if not got and keys.get("error_code") not in (8004, 8022, 8023,
+                                                      8024, 9429):
+            retry = self._legacy_login("getuserkeys", key_body,
+                                       devicetypeid=DEVICE_TYPE, anon=True)
+            got = self._usable_keys(retry)
+            if not got:
+                keys = retry
+        if not got:
+            got = self._usable_keys(sess)
+        if not got:
+            die(f"getuserkeys failed: {api_error_text(keys)}")
+        keys = got
+
+        meta_raw          = password_decrypt(keys["enc_meta_key"], password)
+        priv_raw          = password_decrypt(keys["enc_priv_key"], password)
+        self.meta_key     = base64.b64decode(meta_raw.decode('ascii').strip())
+        self.priv_key_pem = priv_raw.decode('ascii').replace('%', '\n')
+        clear_login_hold()
+
+    # ── Directory operations ───────────────────────────────────────────────────
+
+    def pathlist(self, sync_id: int, hist_id: int = 0,
+                 offset_digest: str = "0") -> dict:
+        return self._api("pathlist", {
+            "showdeleted":            0,
+            "hist_id":                hist_id,
+            "sync_id":                sync_id,
+            "offset_metaname_digest": offset_digest,
+        })
+
+    def pathlist_all(self, sync_id: int) -> list:
+        all_items     = []
+        offset_digest = "0"
+        hist_id       = 0
+        while True:
+            result    = self.pathlist(sync_id, hist_id=hist_id,
+                                      offset_digest=offset_digest)
+            new_items = result.get("pathlist", [])
+            all_items.extend(new_items)
+            last_digest = str(result.get("last_metaname_digest", "0"))
+            if not new_items or last_digest == offset_digest:
+                break
+            offset_digest = last_digest
+            hist_id       = result.get("hist_id", hist_id)
+        return all_items
+
+    def ls(self, sync_id: int) -> list:
+        items = []
+        for item in self.pathlist_all(sync_id):
+            enc = item.get("enc_name", "")
+            try:
+                name = (filename_decrypt(enc, self.meta_key)
+                        if enc.startswith("1:") else enc)
+            except Exception:
+                name = enc
+            entry         = dict(item)
+            entry["name"] = name
+            items.append(entry)
+        return items
+
+    def resolve_path(self, path: str, root_id: int) -> tuple:
+        parts = [p for p in path.strip("/").split("/") if p]
+        if not parts:
+            return root_id, ""
+        current_id = root_id
+        for i, part in enumerate(parts[:-1]):
+            items = self.ls(current_id)
+            match = next((x for x in items
+                          if x["name"] == part and x["type"] == "dir"), None)
+            if not match:
+                die(f"Directory not found: /{'/'.join(parts[:i+1])}")
+            current_id = match["sync_id"]
+        return current_id, parts[-1]
+
+    def find(self, path: str, root_id: int) -> dict:
+        parent_id, name = self.resolve_path(path, root_id)
+        if not name:
+            return {"sync_id": root_id, "type": "dir", "name": "/"}
+        items = self.ls(parent_id)
+        match = next((x for x in items if x["name"] == name), None)
+        if not match:
+            die(f"Not found: {path}")
+        return match
+
+    def mkdir_one(self, name: str, parent_sync_id: int) -> dict:
+        enc_name = filename_encrypt(name, self.meta_key)
+        pre      = self._api("pathpreupload", {
+            "sync_pid": parent_sync_id,
+            "enc_name": enc_name,
+        })
+        sharekey       = decrypt_sharekey(pre["enc_share_key"], self.priv_key_pem)
+        enc_share_name = filename_encrypt(name, sharekey)
+        return self._api("pathadd", {
+            "sync_pid":  parent_sync_id,
+            "new_name":  enc_name,
+            "share_names": [{
+                "sync_id":        parent_sync_id,
+                "sharekey_id":    pre["share_key_id"],
+                "enc_share_name": enc_share_name,
+                "servtime":       str(pre["servtime"]),
+            }],
+        })
+
+    def mkdir_p(self, parts: list, root_id: int) -> int:
+        current_id = root_id
+        for part in parts:
+            items = self.ls(current_id)
+            match = next((x for x in items
+                          if x["name"] == part and x["type"] == "dir"), None)
+            if match:
+                current_id = match["sync_id"]
+            else:
+                if any(x["name"] == part for x in items):
+                    die(f"Already exists as a file: {part}")
+                result = self.mkdir_one(part, current_id)
+                if not result.get("success"):
+                    die(f"mkdir failed for '{part}': {result}")
+                current_id = result["pathitem"]["sync_id"]
+        return current_id
+
+    # ── File operations ────────────────────────────────────────────────────────
+
+    def get_file_keys(self, file_items: list) -> dict:
+        pathitems = []
+        for f in file_items:
+            name = f.get("name", "")
+            ext  = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+            pathitems.append({
+                "share_id":      f["share_id"],
+                "blob_id":       f["blob_id"],
+                "sync_id":       f["sync_id"],
+                "ext":           base64.b64encode(ext.encode()).decode(),
+                "link_cachekey": None,
+                "size":          f["size"],
+                "user_id":       self.uid,
+            })
+        return self._api("pathdata", {
+            "pathitems": pathitems,
+            "pubkey":    self.pubkey_id,
+        })
+
+    def download_file(self, item: dict, keys_resp: dict,
+                      local_dest: str, workers: int = 4):
+        """
+        Download and decrypt a file directly to disk.
+        Supports resume via sidecar and parallel chunk download.
+        Pre-allocates the full file for immediate streaming playback.
+        """
+        sync_id  = item["sync_id"]
+        cachekey = item["cachekey"]
+        filesize = item["size"]
+
+        dk_info  = keys_resp["datakeys"][str(sync_id)]
+        sk_b64   = keys_resp["sharekeys"][dk_info["share_key_id"]]
+        sharekey = decrypt_sharekey(sk_b64, self.priv_key_pem)
+        data_key = decrypt_datakey(dk_info["enc_data_key"], sharekey)
+
+        enc_filesize  = (GCM_OVERHEAD *
+                         math.ceil(filesize / GCM_PAYLOAD_SIZE) + filesize)
+        total_chunks  = math.ceil(enc_filesize / GCM_PACKET_SIZE)
+
+        # ── Resume ────────────────────────────────────────────────────────────
+        state      = load_state(local_dest)
+        saved_done = set(state.get("done_chunks", []))
+        done_chunks = set()
+
+        if os.path.exists(local_dest) and saved_done:
+            if os.path.getsize(local_dest) == filesize:
+                print(f"Already complete: {local_dest}")
+                remove_state(local_dest)
+                return
+            done_chunks = find_verified_download_chunks(
+                local_dest, filesize, total_chunks, saved_done)
+            if done_chunks:
+                n = len(done_chunks)
+                print(f"Resuming: {n}/{total_chunks} chunks verified "
+                      f"({format_size(n * GCM_PAYLOAD_SIZE)}"
+                      f" / {format_size(filesize)})")
+
+        # ── Pre-allocate ──────────────────────────────────────────────────────
+        if not os.path.exists(local_dest):
+            with open(local_dest, 'wb') as f:
+                if filesize > 0:
+                    f.seek(filesize - 1)
+                    f.write(b'\x00')
+        elif os.path.getsize(local_dest) < filesize:
+            with open(local_dest, 'r+b') as f:
+                f.seek(filesize - 1)
+                f.write(b'\x00')
+
+        write_lock = threading.Lock()
+        state_lock = threading.Lock()
+
+        def write_chunk(chunk_idx: int, plaintext: bytes):
+            with write_lock:
+                with open(local_dest, 'r+b') as f:
+                    f.seek(chunk_idx * GCM_PAYLOAD_SIZE)
+                    f.write(plaintext)
+
+        def record_done(chunk_idx: int):
+            with state_lock:
+                done_chunks.add(chunk_idx)
+                save_state(local_dest, {
+                    "sync_id":     sync_id,
+                    "done_chunks": list(done_chunks),
+                })
+
+        def fetch_chunk(chunk_idx: int) -> tuple:
+            enc_offset = chunk_idx * GCM_PACKET_SIZE
+            length     = min(GCM_PACKET_SIZE, enc_filesize - enc_offset)
+            last_exc   = None
+            for attempt in range(3):
+                try:
+                    r = self.session.get(
+                        f"{self.download_host}/proxyapi.fcgi",
+                        params={
+                            "command":      "download",
+                            "cachekey":     cachekey,
+                            "blobtype":     "btFILE",
+                            "offset":       enc_offset,
+                            "length":       length,
+                            "engine":       ENGINE,
+                            "userid":       self.uid,
+                            "deviceid":     self.web_device_id,
+                            "devicetypeid": self.devicetypeid,
+                        },
+                        timeout=120,
+                    )
+                    r.raise_for_status()
+                    plaintext = decrypt_chunk(r.content, data_key)
+                    write_chunk(chunk_idx, plaintext)
+                    record_done(chunk_idx)
+                    return chunk_idx, len(plaintext)
+                except Exception as e:
+                    last_exc = e
+                    if attempt < 2:
+                        time.sleep(2 ** attempt)
+            raise RuntimeError(
+                f"Chunk {chunk_idx} failed after 3 attempts: {last_exc}")
+
+        pending    = sorted(i for i in range(total_chunks)
+                            if i not in done_chunks)
+        completed  = len(done_chunks)
+        bytes_done = completed * GCM_PAYLOAD_SIZE
+
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers) as executor:
+            futures = {executor.submit(fetch_chunk, i): i for i in pending}
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    _, chunk_bytes = future.result()
+                    completed  += 1
+                    bytes_done += chunk_bytes
+                    pct = min(100, 100 * bytes_done // filesize)
+                    print(f"\r  {pct:3d}%  {format_size(bytes_done)}"
+                          f" / {format_size(filesize)}"
+                          f"  [{completed}/{total_chunks} chunks]",
+                          end="", flush=True)
+            except Exception as e:
+                for f in futures:
+                    f.cancel()
+                print()
+                die(str(e))
+
+        print()
+        actual = os.path.getsize(local_dest)
+        if actual != filesize:
+            die(f"Size mismatch: got {actual}B, expected {filesize}B")
+        remove_state(local_dest)
+
+    def upload_file(self, local_path: str, filename: str,
+                    parent_sync_id: int):
+        """
+        Encrypt and upload a file using the multi-bundle protocol.
+
+        The server accepts ~100MB (800 GCM chunks) per uploadmultichunk
+        call. Each successful bundle response contains either:
+          - redochunks: bundle accepted, send next from restart_from_offset
+          - chunks:     final bundle accepted, ready for webfinishbackup
+
+        Resume policy:
+          - If all bundles uploaded (upload_complete=True in sidecar):
+            skip straight to webfinishbackup.
+          - Otherwise: always start fresh. The server discards partial
+            blobs on disconnection so mid-upload state is useless.
+            The stale sidecar is removed before starting.
+        """
+        filesize      = os.path.getsize(local_path)
+        total_chunks  = math.ceil(max(filesize, 1) / GCM_PAYLOAD_SIZE)
+        total_bundles = math.ceil(total_chunks / UPLOAD_BUNDLE_CHUNKS)
+        enc_size      = filesize + GCM_OVERHEAD * total_chunks
+
+        # ── Resume: only if all bundles already uploaded ───────────────────────
+        state         = load_state(local_path)
+        finish_resume = (state.get("filename")        == filename        and
+                         state.get("parent_sync_id")  == parent_sync_id  and
+                         state.get("filesize")        == filesize         and
+                         state.get("upload_complete") is True)
+
+        if finish_resume:
+            print("Resuming: all bundles uploaded, retrying webfinishbackup...")
+            data_key     = bytes.fromhex(state["data_key"])
+            enc_name     = state["enc_name"]
+            pre          = state["pre"]
+            cachekey     = state["cachekey"]
+            blob_id      = state["blob_id"]
+            enc_data_key = state["enc_data_key"]
+            enc_sname    = state["enc_sname"]
+            file_digest  = state["file_digest"]
+
+        else:
+            # Always start completely fresh — remove any stale sidecar
+            remove_state(local_path)
+
+            # ── Prepare metadata ───────────────────────────────────────────────
+            enc_name = filename_encrypt(filename, self.meta_key)
+            pre      = self._api("pathpreupload", {
+                "sync_pid": parent_sync_id,
+                "enc_name": enc_name,
+            })
+            sharekey     = decrypt_sharekey(pre["enc_share_key"],
+                                            self.priv_key_pem)
+            data_key     = os.urandom(32)
+            enc_data_key = encrypt_datakey(data_key, sharekey)
+            enc_sname    = filename_encrypt(filename, sharekey)
+            cachekey     = ""
+            blob_id      = 0
+
+            # ── Compute SHA1 digest (single pass before upload) ────────────────
+            print("  computing digest...", end="", flush=True)
+            sha1 = hashlib.sha1()
+            with open(local_path, 'rb') as f:
+                while True:
+                    block = f.read(1 << 20)
+                    if not block:
+                        break
+                    sha1.update(block)
+            file_digest = encrypt_digest(sha1.digest(), data_key)
+            print(f"\r  digest computed.   ")
+
+            # ── Upload bundles ─────────────────────────────────────────────────
+            plain_offset = 0
+            bundle_num   = 1
+
+            with open(local_path, 'rb') as f:
+                while plain_offset < filesize:
+
+                    # Encrypt one bundle worth of chunks
+                    bundle_enc   = b""
+                    bundle_plain = 0
+                    while bundle_plain < UPLOAD_BUNDLE_PLAIN:
+                        chunk = f.read(GCM_PAYLOAD_SIZE)
+                        if not chunk:
+                            break
+                        bundle_enc   += encrypt_chunk(
+                            chunk, data_key, plain_offset + bundle_plain)
+                        bundle_plain += len(chunk)
+
+                    bundle_enc_size = len(bundle_enc)
+                    crc = format(
+                        zlib.crc32(bundle_enc) & 0xFFFFFFFF, '08x')
+
+                    sent = plain_offset + bundle_plain
+                    pct  = min(99, 100 * sent // filesize)
+                    print(f"\r  {pct:3d}%  {format_size(sent)}"
+                          f" / {format_size(filesize)}"
+                          f"  [bundle {bundle_num}/{total_bundles}]",
+                          end="", flush=True)
+
+                    enc_offset = (plain_offset // GCM_PAYLOAD_SIZE) * GCM_PACKET_SIZE
+
+                    json_meta = {
+                        "device_sig_b64": pre["device_sig_b64"],
+                        "backup_id":      pre["backup_id"],
+                        "device_id":      pre["device_id"],
+                        "user_id":        self.uid,
+                        "servtime":       pre["servtime"],
+                        "chunks": [{
+                            "object_type":          "btFILE",
+                            "cachekey":             cachekey,
+                            "payload_crc32":        crc,
+                            "enc_offset_byte":      enc_offset,
+                            "payload_len":          bundle_enc_size,
+                            "enc_chunk_size_bytes": bundle_enc_size,
+                        }]
+                    }
+
+                    # Upload with retries
+                    last_exc = None
+                    up       = None
+                    for attempt in range(3):
+                        try:
+                            r = self.session.post(
+                                f"{self.upload_host}/upload.fcgi",
+                                params={
+                                    "command":      "uploadmultichunk",
+                                    "engine":       ENGINE,
+                                    "userid":       self.uid,
+                                    "deviceid":     self.web_device_id,
+                                    "devicetypeid": self.devicetypeid,
+                                },
+                                files=[
+                                    ("json", (None,
+                                              json.dumps(json_meta),
+                                              "text/plain")),
+                                    ("payload0", ("payload0.data",
+                                                  bundle_enc,
+                                                  "application/octet-stream")),
+                                ],
+                                headers={"Content-Type": None},
+                                timeout=3600,
+                            )
+                            r.raise_for_status()
+                            up = r.json()
+                            break
+                        except Exception as e:
+                            last_exc = e
+                            if attempt < 2:
+                                print(f"\n  bundle {bundle_num} error, "
+                                      f"retrying ({attempt+1}/3)...",
+                                      end="", flush=True)
+                                time.sleep(5 * (attempt + 1))
+                    else:
+                        print()
+                        die(f"Bundle {bundle_num} failed after 3 attempts:"
+                            f" {last_exc}")
+
+                    if up.get("redochunks"):
+                        # Error — resend from this offset
+                        redo     = up["redochunks"][0]
+                        cachekey = redo["cachekey"]
+                        blob_id  = redo["blob_id"]
+                        enc_chunks_sent = redo["restart_from_offset"] // GCM_PACKET_SIZE
+                        plain_offset    = enc_chunks_sent * GCM_PAYLOAD_SIZE
+                        bundle_num     += 1
+                        f.seek(plain_offset)
+
+                    elif up.get("chunks"):
+                        # Bundle accepted — get cachekey for next bundle
+                        cachekey     = up["chunks"][0]["cachekey"]
+                        blob_id      = up["chunks"][0]["blob_id"]
+                        plain_offset += bundle_plain  # advance by what we actually sent
+                        bundle_num   += 1
+                        # DON'T exit loop — keep sending until plain_offset >= filesize
+
+                    else:
+                        print()
+                        die(f"uploadmultichunk unexpected response: {up}")
+
+            print(f"\r  100%  {format_size(filesize)}"
+                  f" / {format_size(filesize)}"
+                  f"  [{total_bundles}/{total_bundles} bundles]     ")
+
+            # Save state so webfinishbackup can be retried if interrupted
+            save_state(local_path, {
+                "filename":        filename,
+                "parent_sync_id":  parent_sync_id,
+                "filesize":        filesize,
+                "data_key":        data_key.hex(),
+                "enc_name":        enc_name,
+                "pre":             pre,
+                "enc_data_key":    enc_data_key,
+                "enc_sname":       enc_sname,
+                "cachekey":        cachekey,
+                "blob_id":         blob_id,
+                "file_digest":     file_digest,
+                "enc_size":        enc_size,
+                "upload_complete": True,
+            })
+
+        # ── webfinishbackup ───────────────────────────────────────────────────
+        finish = {
+            "cachekey":             cachekey,
+            "blob_id":              blob_id,
+            "size_bytes":           filesize,
+            "piece_size_bytes":     filesize,
+            "file_digest":          file_digest,
+            "piece_digest":         file_digest,
+            "enc_piece_size_bytes": enc_size,
+            "share_id":             pre["share_id"],
+            "share_sequence":       pre["share_sequence"],
+            "keys": [{
+                "enc_data_key":   enc_data_key,
+                "sync_id":        parent_sync_id,
+                "sharekey_id":    pre["share_key_id"],
+                "enc_share_name": enc_sname,
+                "servtime":       str(pre["servtime"]),
+            }],
+            "sync_pid": parent_sync_id,
+            "enc_name": enc_name,
+            "stats":    "1,0,0,0,0,0,0,0,0,0",
+        }
+        finish = sign_request(finish, self.access_token, self.access_secret,
+                               self.uid, self.web_device_id)
+        r2 = self.session.post(
+            f"{self.upload_host}/upload.fcgi",
+            params={
+                "command":      "webfinishbackup",
+                "engine":       ENGINE,
+                "userid":       self.uid,
+                "deviceid":     self.web_device_id,
+                "devicetypeid": self.devicetypeid,
+            },
+            files=[("json", (None, json.dumps(finish), "text/plain"))],
+            headers={"Content-Type": None},
+        )
+        r2.raise_for_status()
+        result = r2.json()
+        if not result.get("success"):
+            die(f"webfinishbackup failed: {result}")
+
+        remove_state(local_path)
+        return result
+
+    def delete(self, sync_id: int):
+        dump    = self._api("batchdumpdirs", {
+            "sync_id":      sync_id,
+            "active_level": "1",
+        })
+        all_ids = list(dump.get("sync_ids", {}).keys()) or [str(sync_id)]
+        for sid in all_ids:
+            self._api("batchdelete", {"sync_id": int(sid)})
+
+    def rename(self, sync_id: int, new_name: str) -> dict:
+        return self._api("backgroundmove", {
+            "sync_id": sync_id,
+            "name":    filename_encrypt(new_name, self.meta_key),
+        })
+
+    def move(self, sync_id: int, new_parent_id: int) -> dict:
+        return self._api("backgroundmove", {
+            "sync_id":  sync_id,
+            "sync_pid": new_parent_id,
+            "name":     "",
+        })
+
+    def wait_for_job(self, job_id: str, timeout: int = 60):
+        if not job_id:
+            return
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            result = self._api("getjoblock", {})
+            if not any(j.get("job_id") == job_id
+                       for j in result.get("joblock", [])):
+                return
+            time.sleep(1)
+        print("Warning: job did not complete within timeout", file=sys.stderr)
+
+
+# ── CLI helpers ────────────────────────────────────────────────────────────────
+
+def get_root(cfg: dict, args) -> tuple:
+    use_files = getattr(args, "files", False)
+    use_vault = getattr(args, "vault", False)
+    default   = cfg.get("default_root", "vault")
+    if use_files or (default == "files" and not use_vault):
+        root_id = cfg.get("syncus_sync_id")
+        if not root_id:
+            die("Files root not available. Run 'synccom login' again.")
+        return root_id, "Files"
+    return cfg["web_sync_id"], "Vault"
+
+
+def add_root_flags(p):
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("-f", "--files", action="store_true",
+                   help="Operate on Files root (desktop sync)")
+    g.add_argument("--vault", action="store_true",
+                   help="Operate on Vault root (default)")
+
+
+# ── CLI commands ───────────────────────────────────────────────────────────────
+
+def _password_from_stdin() -> str:
+    line = sys.stdin.readline()
+    if line.endswith("\n"):
+        line = line[:-1]
+    if line.endswith("\r"):
+        line = line[:-1]
+    return line
+
+
+def cmd_login(args):
+    refuse_login_hold()
+    email = (getattr(args, "email", None) or "").strip()
+    password = getattr(args, "password", None)
+    if not email:
+        email = input("Email: ").strip()
+    if password is None:
+        if sys.stdin.isatty():
+            password = getpass.getpass("Password: ")
+        else:
+            password = _password_from_stdin()
+    if not email or not password:
+        die("Email and password required")
+    print("Authenticating...")
+    client = SyncClient()
+    client.login(email, password)
+    cfg = client.to_config()
+    if os.path.exists(CONFIG_PATH):
+        try:
+            cfg["default_root"] = load_config().get("default_root", "vault")
+        except Exception:
+            pass
+    save_config(cfg)
+    print(f"Logged in as {email}")
+    print(f"Vault root:  sync_id={cfg['web_sync_id']}")
+    print(f"Files root:  sync_id={cfg.get('syncus_sync_id', 'N/A')}")
+    print(f"Credentials saved to {CONFIG_PATH}")
+
+
+def cmd_logout(args):
+    cfg    = load_config()
+    client = SyncClient().from_config(cfg)
+    try:
+        if client._api("sessiondelete", {}).get("success"):
+            print("Remote session invalidated.")
+    except Exception as e:
+        print(f"Warning: could not invalidate remote session: {e}",
+              file=sys.stderr)
+    try:
+        os.remove(CONFIG_PATH)
+        print("Local credentials removed.")
+    except FileNotFoundError:
+        pass
+
+
+def cmd_ls(args):
+    cfg     = load_config()
+    client  = SyncClient().from_config(cfg)
+    root_id, _ = get_root(cfg, args)
+    path    = args.path or "/"
+
+    if path == "/":
+        items = client.ls(root_id)
+    else:
+        item = client.find(path, root_id)
+        if item["type"] != "dir":
+            print(f"- {format_size(item['size']):>8}  {item['name']}")
+            return
+        items = client.ls(item["sync_id"])
+
+    items.sort(key=lambda x: (x["type"] != "dir", x["name"].lower()))
+    for item in items:
+        if item["type"] == "dir":
+            print(f"d {'':>8}  {item['name']}/")
+        else:
+            print(f"- {format_size(item['size']):>8}  {item['name']}")
+
+
+def cmd_mkdir(args):
+    cfg     = load_config()
+    client  = SyncClient().from_config(cfg)
+    root_id, _ = get_root(cfg, args)
+    parts   = [p for p in args.path.strip("/").split("/") if p]
+
+    if not parts:
+        die("Invalid path")
+
+    if args.parents:
+        client.mkdir_p(parts, root_id)
+        print(f"Created: {args.path}")
+    else:
+        parent_id = (client.mkdir_p(parts[:-1], root_id)
+                     if len(parts) > 1 else root_id)
+        name      = parts[-1]
+        if any(x["name"] == name for x in client.ls(parent_id)):
+            die(f"Already exists: {args.path}")
+        result = client.mkdir_one(name, parent_id)
+        if result.get("success"):
+            print(f"Created: {args.path}")
+        else:
+            die(f"mkdir failed: {result}")
+
+
+def cmd_upload(args):
+    local_path  = args.local_file
+    remote_path = args.remote_path
+
+    if not os.path.isfile(local_path):
+        die(f"File not found: {local_path}")
+
+    cfg     = load_config()
+    client  = SyncClient().from_config(cfg)
+    root_id, _ = get_root(cfg, args)
+
+    local_filename = os.path.basename(local_path)
+
+    if not remote_path:
+        parent_id = root_id
+        filename  = local_filename
+    else:
+        parts = [p for p in remote_path.strip("/").split("/") if p]
+        if not parts:
+            parent_id = root_id
+            filename  = local_filename
+        elif args.parents:
+            filename  = parts[-1]
+            parent_id = client.mkdir_p(parts[:-1], root_id)
+        else:
+            try:
+                item = client.find(remote_path, root_id)
+                if item["type"] == "dir":
+                    parent_id = item["sync_id"]
+                    filename  = local_filename
+                else:
+                    die(f"Remote file already exists: {remote_path}")
+            except SystemExit as e:
+                if "Not found"          not in str(e) and \
+                   "Directory not found" not in str(e):
+                    raise
+                filename     = parts[-1]
+                parent_parts = parts[:-1]
+                if parent_parts:
+                    parent_str  = "/" + "/".join(parent_parts)
+                    parent_item = client.find(parent_str, root_id)
+                    if parent_item["type"] != "dir":
+                        die(f"Not a directory: {parent_str}")
+                    parent_id = parent_item["sync_id"]
+                else:
+                    parent_id = root_id
+
+    # Skip duplicate check only if we're resuming a webfinishbackup
+    state         = load_state(local_path)
+    finish_resume = (state.get("filename")        == filename   and
+                     state.get("parent_sync_id")  == parent_id  and
+                     state.get("filesize")        == os.path.getsize(local_path) and
+                     state.get("upload_complete") is True)
+    if not finish_resume:
+        existing = client.ls(parent_id)
+        if any(x["name"] == filename for x in existing):
+            die(f"Already exists: {filename} (delete it first to replace)")
+
+    filesize      = os.path.getsize(local_path)
+    total_chunks  = math.ceil(max(filesize, 1) / GCM_PAYLOAD_SIZE)
+    total_bundles = math.ceil(total_chunks / UPLOAD_BUNDLE_CHUNKS)
+    print(f"Uploading {local_path} "
+          f"({format_size(filesize)}, "
+          f"{total_chunks} chunk(s), "
+          f"{total_bundles} bundle(s))...")
+
+    result = client.upload_file(local_path, filename, parent_id)
+    dest   = remote_path or f"/{filename}"
+    print(f"Uploaded to {dest} (sync_id={result['sync_id']})")
+
+
+def cmd_download(args):
+    cfg     = load_config()
+    client  = SyncClient().from_config(cfg)
+    root_id, _ = get_root(cfg, args)
+
+    item = client.find(args.remote_path, root_id)
+    if item["type"] == "dir":
+        die(f"{args.remote_path} is a directory")
+
+    local_dest = args.local_dest or item["name"]
+    if os.path.isdir(local_dest):
+        local_dest = os.path.join(local_dest, item["name"])
+
+    workers = getattr(args, "jobs", 4)
+    print(f"Downloading {args.remote_path} "
+          f"({format_size(item['size'])}, {workers} parallel workers)...")
+
+    keys_resp = client.get_file_keys([item])
+    if not keys_resp.get("success"):
+        die(f"Failed to get file keys: {keys_resp}")
+
+    client.download_file(item, keys_resp,
+                         local_dest=local_dest,
+                         workers=workers)
+    print(f"Saved to {local_dest}")
+
+
+def cmd_mv(args):
+    cfg     = load_config()
+    client  = SyncClient().from_config(cfg)
+    root_id, _ = get_root(cfg, args)
+
+    src      = args.src.rstrip("/")
+    dest     = args.dest.rstrip("/")
+    src_item = client.find(src, root_id)
+
+    src_parts  = [p for p in src.strip("/").split("/") if p]
+    dest_parts = [p for p in dest.strip("/").split("/") if p]
+    src_name   = src_parts[-1] if src_parts else ""
+    dest_name  = dest_parts[-1] if dest_parts else ""
+
+    try:
+        dest_item = client.find(dest, root_id)
+        if dest_item["type"] == "dir":
+            result = client.move(src_item["sync_id"], dest_item["sync_id"])
+        else:
+            die(f"Destination already exists as a file: {dest}")
+    except SystemExit as e:
+        if "Not found"          not in str(e) and \
+           "Directory not found" not in str(e):
+            raise
+        dest_parent_parts = dest_parts[:-1]
+        new_parent_id = (
+            client.find("/" + "/".join(dest_parent_parts),
+                        root_id)["sync_id"]
+            if dest_parent_parts else root_id
+        )
+        src_parent_id = (
+            client.find("/" + "/".join(src_parts[:-1]),
+                        root_id)["sync_id"]
+            if len(src_parts) > 1 else root_id
+        )
+        if new_parent_id == src_parent_id:
+            result = client.rename(src_item["sync_id"], dest_name)
+        else:
+            result = client.move(src_item["sync_id"], new_parent_id)
+            if dest_name != src_name and result.get("success"):
+                new_id = result.get("new_sync_id", src_item["sync_id"])
+                result = client.rename(new_id, dest_name)
+
+    if result.get("success"):
+        job_id = result.get("job_id", "")
+        if job_id:
+            print(f"Moving in background (job {job_id})...")
+            client.wait_for_job(job_id)
+        print(f"Done: {src} → {dest}")
+    else:
+        die(f"mv failed: {result}")
+
+
+def cmd_rm(args):
+    cfg     = load_config()
+    client  = SyncClient().from_config(cfg)
+    root_id, _ = get_root(cfg, args)
+
+    item = client.find(args.path, root_id)
+    if item["type"] == "dir" and not args.recursive:
+        die(f"{args.path} is a directory (use -r to delete recursively)")
+
+    client.delete(item["sync_id"])
+    print(f"Deleted: {args.path}")
+
+
+# ── Entry point ────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="synccom",
+        description="sync.com Linux command-line client",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command", metavar="command")
+    sub.required = True
+
+    p_login = sub.add_parser(
+        "login",
+        help="Authenticate and save credentials",
+    )
+    p_login.add_argument(
+        "email", nargs="?",
+        help="Account email. Prompted for when omitted",
+    )
+    p_login.add_argument(
+        "password", nargs="?",
+        help="Password. Prompted for on a terminal; otherwise one line "
+             "from stdin. An argument is visible in the process list "
+             "while logging in",
+    )
+    sub.add_parser("logout", help="Invalidate session and remove credentials")
+
+    p_ls = sub.add_parser("ls", help="List remote directory")
+    add_root_flags(p_ls)
+    p_ls.add_argument("path", nargs="?", default="/",
+                      help="Remote path (default: /)")
+
+    p_mkdir = sub.add_parser("mkdir", help="Create remote directory")
+    add_root_flags(p_mkdir)
+    p_mkdir.add_argument("-p", "--parents", action="store_true",
+                         help="Create parent directories as needed")
+    p_mkdir.add_argument("path", help="Remote path to create")
+
+    p_up = sub.add_parser("upload", help="Upload a local file")
+    add_root_flags(p_up)
+    p_up.add_argument("-p", "--parents", action="store_true",
+                      help="Create remote parent directories as needed")
+    p_up.add_argument("local_file",  help="Local file to upload")
+    p_up.add_argument("remote_path", nargs="?",
+                      help="Remote destination path or directory")
+
+    p_dl = sub.add_parser("download", help="Download a remote file")
+    add_root_flags(p_dl)
+    p_dl.add_argument("-j", "--jobs", type=int, default=4,
+                      help="Parallel download workers (default: 4)")
+    p_dl.add_argument("remote_path", help="Remote file path")
+    p_dl.add_argument("local_dest",  nargs="?",
+                      help="Local destination file or directory")
+
+    p_mv = sub.add_parser("mv", help="Move or rename a remote file/directory")
+    add_root_flags(p_mv)
+    p_mv.add_argument("src",  help="Source remote path")
+    p_mv.add_argument("dest", help="Destination remote path")
+
+    p_rm = sub.add_parser("rm", help="Delete a remote file or directory")
+    add_root_flags(p_rm)
+    p_rm.add_argument("-r", "--recursive", action="store_true",
+                      help="Delete directory and all its contents")
+    p_rm.add_argument("path", help="Remote path to delete")
+
+    args = parser.parse_args()
+    {
+        "login":    cmd_login,
+        "logout":   cmd_logout,
+        "ls":       cmd_ls,
+        "mkdir":    cmd_mkdir,
+        "upload":   cmd_upload,
+        "download": cmd_download,
+        "mv":       cmd_mv,
+        "rm":       cmd_rm,
+    }[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
