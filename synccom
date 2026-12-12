@@ -25,6 +25,14 @@ rejects has to be created again with 'synccom login'.
 The default root (vault or files) can be set in the config file:
     "default_root": "vault"   # or "files"
 
+A chroot confines every remote path to a directory that already exists.
+"/" is that directory, and ".." cannot climb out of it. allow_files and
+allow_vault can each be set false to reject that root. login keeps
+these settings.
+
+    "chroot": "/Pelicanus/Backups/hostname",
+    "allow_files": false
+
 Resume state for interrupted transfers is stored in <filename>.synctmp
 alongside the destination file. It is removed on successful completion.
 
@@ -1223,16 +1231,118 @@ class SyncClient:
 
 # ── CLI helpers ────────────────────────────────────────────────────────────────
 
+def cfg_bool(cfg: dict, key: str, default: bool = True) -> bool:
+    if key not in cfg or cfg[key] is None:
+        return default
+    val = cfg[key]
+    if isinstance(val, str):
+        return val.strip().lower() not in ("0", "false", "no", "off")
+    return bool(val)
+
+
+def chroot_parts(cfg: dict) -> list:
+    raw = cfg.get("chroot")
+    if raw is None or raw == "":
+        return []
+    if not isinstance(raw, str):
+        die("chroot must be a path")
+    parts = []
+    for part in raw.split("/"):
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            die("chroot must not contain ..")
+        parts.append(part)
+    return parts
+
+
+def confine_user_path(cfg: dict, path: str) -> str:
+    """Path the user asked for, relative to the chroot.
+
+    "/" is the chroot directory. A path that already starts with the
+    chroot is accepted as that same location. ".." cannot climb out.
+    """
+    jail = chroot_parts(cfg)
+    if not jail:
+        return path if path else "/"
+    cleaned = [p for p in (path or "").split("/") if p and p != "."]
+    if (len(cleaned) >= len(jail)
+            and all(a == b and a != ".."
+                    for a, b in zip(cleaned[:len(jail)], jail))):
+        rest = cleaned[len(jail):]
+    else:
+        rest = cleaned
+    rel = []
+    for part in rest:
+        if part == "..":
+            if not rel:
+                die(f"Path escapes chroot: {path}")
+            rel.pop()
+            continue
+        rel.append(part)
+    if not rel:
+        return "/"
+    return "/" + "/".join(rel)
+
+
 def get_root(cfg: dict, args) -> tuple:
     use_files = getattr(args, "files", False)
     use_vault = getattr(args, "vault", False)
     default   = cfg.get("default_root", "vault")
-    if use_files or (default == "files" and not use_vault):
+    if use_files:
+        kind = "files"
+    elif use_vault or default != "files":
+        kind = "vault"
+    else:
+        kind = "files"
+    if kind == "files" and not cfg_bool(cfg, "allow_files", True):
+        die("Files root is disabled in config")
+    if kind == "vault" and not cfg_bool(cfg, "allow_vault", True):
+        die("Vault root is disabled in config")
+    if kind == "files":
         root_id = cfg.get("syncus_sync_id")
         if not root_id:
             die("Files root not available. Run 'synccom login' again.")
         return root_id, "Files"
     return cfg["web_sync_id"], "Vault"
+
+
+def jail_root(client, cfg: dict, root_id: int) -> int:
+    current = root_id
+    walked  = []
+    for part in chroot_parts(cfg):
+        match = next((x for x in client.ls(current)
+                      if x["name"] == part and x["type"] == "dir"), None)
+        if not match:
+            where = "/" + "/".join(walked + [part])
+            die(f"chroot directory not found: {where}")
+        current = match["sync_id"]
+        walked.append(part)
+    return current
+
+
+def begin(args):
+    cfg     = load_config()
+    client  = SyncClient().from_config(cfg)
+    root_id, _ = get_root(cfg, args)
+    return cfg, client, jail_root(client, cfg, root_id)
+
+
+def require_below_root(path: str, action: str):
+    if not [p for p in path.strip("/").split("/") if p]:
+        die(f"Refusing to {action} the root directory")
+
+
+POLICY_KEYS = ("default_root", "chroot", "allow_files", "allow_vault")
+
+
+def keep_policy(cfg: dict, previous) -> dict:
+    if not isinstance(previous, dict):
+        return cfg
+    for key in POLICY_KEYS:
+        if key in previous:
+            cfg[key] = previous[key]
+    return cfg
 
 
 def add_root_flags(p):
@@ -1273,7 +1383,7 @@ def cmd_login(args):
     cfg = client.to_config()
     if os.path.exists(CONFIG_PATH):
         try:
-            cfg["default_root"] = load_config().get("default_root", "vault")
+            keep_policy(cfg, load_config())
         except Exception:
             pass
     save_config(cfg)
@@ -1300,10 +1410,8 @@ def cmd_logout(args):
 
 
 def cmd_ls(args):
-    cfg     = load_config()
-    client  = SyncClient().from_config(cfg)
-    root_id, _ = get_root(cfg, args)
-    path    = args.path or "/"
+    cfg, client, root_id = begin(args)
+    path    = confine_user_path(cfg, args.path or "/")
 
     if path == "/":
         items = client.ls(root_id)
@@ -1323,10 +1431,9 @@ def cmd_ls(args):
 
 
 def cmd_mkdir(args):
-    cfg     = load_config()
-    client  = SyncClient().from_config(cfg)
-    root_id, _ = get_root(cfg, args)
-    parts   = [p for p in args.path.strip("/").split("/") if p]
+    cfg, client, root_id = begin(args)
+    parts   = [p for p in confine_user_path(cfg, args.path).strip("/").split("/")
+               if p]
 
     if not parts:
         die("Invalid path")
@@ -1354,11 +1461,12 @@ def cmd_upload(args):
     if not os.path.isfile(local_path):
         die(f"File not found: {local_path}")
 
-    cfg     = load_config()
-    client  = SyncClient().from_config(cfg)
-    root_id, _ = get_root(cfg, args)
+    cfg, client, root_id = begin(args)
 
     local_filename = os.path.basename(local_path)
+
+    if remote_path:
+        remote_path = confine_user_path(cfg, remote_path)
 
     if not remote_path:
         parent_id = root_id
@@ -1419,11 +1527,10 @@ def cmd_upload(args):
 
 
 def cmd_download(args):
-    cfg     = load_config()
-    client  = SyncClient().from_config(cfg)
-    root_id, _ = get_root(cfg, args)
+    cfg, client, root_id = begin(args)
+    remote_path = confine_user_path(cfg, args.remote_path)
 
-    item = client.find(args.remote_path, root_id)
+    item = client.find(remote_path, root_id)
     if item["type"] == "dir":
         die(f"{args.remote_path} is a directory")
 
@@ -1432,7 +1539,7 @@ def cmd_download(args):
         local_dest = os.path.join(local_dest, item["name"])
 
     workers = getattr(args, "jobs", 4)
-    print(f"Downloading {args.remote_path} "
+    print(f"Downloading {remote_path} "
           f"({format_size(item['size'])}, {workers} parallel workers)...")
 
     keys_resp = client.get_file_keys([item])
@@ -1446,12 +1553,11 @@ def cmd_download(args):
 
 
 def cmd_mv(args):
-    cfg     = load_config()
-    client  = SyncClient().from_config(cfg)
-    root_id, _ = get_root(cfg, args)
+    cfg, client, root_id = begin(args)
 
-    src      = args.src.rstrip("/")
-    dest     = args.dest.rstrip("/")
+    src  = confine_user_path(cfg, args.src)
+    dest = confine_user_path(cfg, args.dest)
+    require_below_root(src, "move")
     src_item = client.find(src, root_id)
 
     src_parts  = [p for p in src.strip("/").split("/") if p]
@@ -1499,11 +1605,11 @@ def cmd_mv(args):
 
 
 def cmd_rm(args):
-    cfg     = load_config()
-    client  = SyncClient().from_config(cfg)
-    root_id, _ = get_root(cfg, args)
+    cfg, client, root_id = begin(args)
+    path = confine_user_path(cfg, args.path)
+    require_below_root(path, "delete")
 
-    item = client.find(args.path, root_id)
+    item = client.find(path, root_id)
     if item["type"] == "dir" and not args.recursive:
         die(f"{args.path} is a directory (use -r to delete recursively)")
 
